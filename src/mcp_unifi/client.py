@@ -27,6 +27,8 @@ RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 MAX_PAGES = 100
 # Documented maximum on the Site Manager "Response Format" page.
 MAX_PAGE_SIZE = 500
+# Maximum `limit` in the Network API spec (v11.1.61); its default is 25.
+NETWORK_MAX_LIMIT = 200
 
 _ERROR_BODY_LIMIT = 500
 _backoff = wait_exponential(multiplier=1, min=1, max=10)
@@ -138,6 +140,53 @@ class UniFiClient:
             )
         return result
 
+    async def paginate_offset(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        offset: int = 0,
+        limit: int | None = None,
+        fetch_all: bool = False,
+    ) -> dict[str, Any]:
+        """Fetch one page (or, with fetch_all, every page up to MAX_PAGES) of an offset/limit
+        list endpoint, such as the Network API's.
+
+        Returns {"data": [...], "totalCount": n} plus "next_offset" when more results
+        remain. fetch_all without a limit requests NETWORK_MAX_LIMIT items per page. If a
+        later page fails, the error is returned with the items fetched so far and the
+        next_offset of the failed page.
+        """
+        query = dict(params or {})
+        if limit is not None:
+            query["limit"] = limit
+        elif fetch_all:
+            query["limit"] = NETWORK_MAX_LIMIT
+
+        items: list[Any] = []
+        position = offset
+        total = None
+        for _ in range(MAX_PAGES if fetch_all else 1):
+            query["offset"] = position
+            page = await self.get(path, params=query)
+            if "error" in page:
+                if items:
+                    page.update(data=items, next_offset=position)
+                return page
+            batch = page.get("data") or []
+            items.extend(batch)
+            position += len(batch)
+            total = page.get("totalCount")
+            if not batch or total is None or position >= total:
+                return {"data": items, "totalCount": total}
+
+        result: dict[str, Any] = {"data": items, "totalCount": total, "next_offset": position}
+        if fetch_all:
+            result["note"] = (
+                f"Stopped after {MAX_PAGES} pages; pass next_offset to continue from here."
+            )
+        return result
+
 
 def _parse_json(response: httpx.Response) -> dict[str, Any]:
     try:
@@ -151,28 +200,49 @@ def _parse_json(response: httpx.Response) -> dict[str, Any]:
 
 
 def _error_from_response(response: httpx.Response) -> dict[str, Any]:
-    """Map a Site Manager error ({code, httpStatusCode, message, traceId}) to an error dict."""
+    """Map an error response to an error dict.
+
+    Handles Site Manager errors ({code, message, traceId}), Network API errors
+    ({code, message, requestId}), and the console's private API ({meta: {rc, msg}}).
+    """
     error: dict[str, Any] = {"status_code": response.status_code}
     try:
         body = response.json()
     except ValueError:
         body = None
 
+    from_console = False
     if isinstance(body, dict):
-        message = body.get("message") or body.get("code") or "request failed"
+        meta = body.get("meta")
+        meta_msg = meta.get("msg") if isinstance(meta, dict) else None
+        # Site Manager errors carry traceId; errors the console sends back through the
+        # connector carry a private-API meta.msg or a Network API requestId instead.
+        from_console = bool(meta_msg) or "requestId" in body
+        message = body.get("message") or meta_msg or body.get("code") or "request failed"
         error["error"] = f"HTTP {response.status_code}: {message}"
-        for source, target in (("code", "code"), ("traceId", "trace_id")):
+        for source, target in (
+            ("code", "code"),
+            ("traceId", "trace_id"),
+            ("requestId", "request_id"),
+        ):
             if body.get(source):
                 error[target] = body[source]
     else:
         error["error"] = f"HTTP {response.status_code}"
         error["body"] = response.text[:_ERROR_BODY_LIMIT]
 
-    if response.status_code == 401:
+    if response.status_code == 401 and from_console:
+        error["hint"] = (
+            "The console refused the request. Run get_api_key_info to check that the key "
+            "has connector access to this console's Network application."
+        )
+    elif response.status_code == 401:
         error["hint"] = (
             f"The API key was rejected. Check that {API_KEY_ENV} holds a valid Site Manager "
             "API key (sent in the X-API-Key header)."
         )
+    elif response.status_code == 403 and "host not found" in error["error"]:
+        error["hint"] = "No console with this host_id is visible to the key; see get_hosts."
     elif response.status_code == 403:
         error["hint"] = "The API key does not have permission for this request."
     return error
