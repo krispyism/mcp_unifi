@@ -1,4 +1,4 @@
-"""FastMCP server for the UniFi Site Manager API."""
+"""FastMCP server for the UniFi Site Manager API and, through its connector, UniFi Network."""
 
 from __future__ import annotations
 
@@ -20,12 +20,15 @@ mcp = FastMCP(
         "- A site is a UniFi Network site on a host. get_sites returns both siteId and hostId.\n"
         "- get_devices groups devices under the host that manages them.\n"
         "- For ISP metrics on specific sites, get the hostId/siteId pairs from get_sites first.\n"
+        "- network_* tools read one console's UniFi Network app through the connector. They "
+        "take host_id, and a Network site UUID from network_get_sites (not get_sites' siteId).\n"
+        "- For which port a device or client is plugged into, use network_get_topology.\n"
         "- If a call returns 401 or 403, run get_api_key_info to see what the key can reach.\n\n"
         "GUIDELINES:\n"
         "- Every tool here is read-only; nothing changes UniFi configuration.\n"
-        "- List tools return one page by default. When a result includes next_token, more "
-        "results exist: say so, and pass next_token (or fetch_all=True, capped at "
-        f"{MAX_PAGES} pages) to get more.\n"
+        "- List tools return one page by default. When a result includes next_token or "
+        "next_offset, more results exist: say so, and pass it back (or fetch_all=True, capped "
+        f"at {MAX_PAGES} pages) to get more.\n"
         "- When summarizing a list, state how many items it covers and whether it is complete.\n"
     ),
 )
@@ -48,4 +51,11 @@ def get_client() -> UniFiClient:
 
 
 # Tool modules register themselves on `mcp` when imported.
-from mcp_unifi.tools import account, hosts, isp_metrics, sdwan  # noqa: E402, F401
+from mcp_unifi.tools import (  # noqa: E402, F401
+    account,
+    hosts,
+    isp_metrics,
+    network,
+    network_topology,
+    sdwan,
+)

@@ -35,6 +35,12 @@ class TestRegistration:
             "get_sdwan_configs",
             "get_sdwan_config",
             "get_sdwan_config_status",
+            "network_get_sites",
+            "network_get_devices",
+            "network_get_device",
+            "network_get_device_statistics",
+            "network_get_clients",
+            "network_get_topology",
         }
         assert all(t.annotations.read_only_hint for t in tools)
 

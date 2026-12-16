@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 import mcp_unifi.client as client_mod
-from mcp_unifi.client import MAX_ATTEMPTS, UniFiClient
+from mcp_unifi.client import API_KEY_ENV, MAX_ATTEMPTS, UniFiClient
 from mcp_unifi.server import get_client
 
 
@@ -79,6 +79,56 @@ class TestErrors:
             "status_code": 200,
             "body": "<html>oops",
         }
+
+
+class TestConsoleErrors:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"meta": {"rc": "error", "msg": "api.err.LoginRequired"}, "data": []},
+            {"statusCode": 401, "message": "Unauthorized", "requestId": "r1"},
+        ],
+    )
+    async def test_console_401_gets_connector_hint_not_key_hint(self, client, mock_api, body):
+        mock_api.get("/p").mock(return_value=httpx.Response(401, json=body))
+        result = await client.get("/p")
+        assert "connector access" in result["hint"]
+        assert API_KEY_ENV not in result["hint"]
+
+    async def test_private_api_error_message_comes_from_meta_msg(self, client, mock_api):
+        mock_api.get("/p").mock(
+            return_value=httpx.Response(
+                401, json={"meta": {"rc": "error", "msg": "api.err.NoSiteContext"}, "data": []}
+            )
+        )
+        assert (await client.get("/p"))["error"] == "HTTP 401: api.err.NoSiteContext"
+
+    async def test_network_api_error_keeps_request_id(self, client, mock_api):
+        mock_api.get("/n").mock(
+            return_value=httpx.Response(
+                404,
+                json={
+                    "statusCode": 404,
+                    "code": "api.resource-not-found",
+                    "message": "Requested resource does not exist",
+                    "requestId": "r1",
+                },
+            )
+        )
+        result = await client.get("/n")
+        assert result["error"] == "HTTP 404: Requested resource does not exist"
+        assert result["code"] == "api.resource-not-found"
+        assert result["request_id"] == "r1"
+
+    async def test_connector_host_not_found_403_names_host_id(self, client, mock_api):
+        mock_api.get("/c").mock(
+            return_value=httpx.Response(403, json={"message": "forbidden: host not found"})
+        )
+        assert "host_id" in (await client.get("/c"))["hint"]
+
+    async def test_plain_403_hint_does_not_mention_host_id(self, client, mock_api):
+        mock_api.get("/c").mock(return_value=httpx.Response(403, json={"message": "forbidden"}))
+        assert "host_id" not in (await client.get("/c"))["hint"]
 
 
 class TestRetries:
@@ -200,3 +250,76 @@ class TestPagination:
         mock_api.get("/v1/sites").mock(return_value=httpx.Response(401, json={}))
         result = await client.paginate("/v1/sites", fetch_all=True)
         assert "data" not in result
+
+
+class TestOffsetPagination:
+    async def test_single_page_returns_next_offset(self, client, mock_api):
+        route = mock_api.get("/n").mock(
+            return_value=httpx.Response(200, json={"data": [1, 2], "totalCount": 5})
+        )
+        result = await client.paginate_offset("/n", offset=1, limit=2)
+        assert result == {"data": [1, 2], "totalCount": 5, "next_offset": 3}
+        params = route.calls.last.request.url.params
+        assert (params["offset"], params["limit"]) == ("1", "2")
+
+    async def test_last_page_has_no_next_offset(self, client, mock_api):
+        mock_api.get("/n").mock(
+            return_value=httpx.Response(200, json={"data": [1, 2], "totalCount": 2})
+        )
+        assert await client.paginate_offset("/n") == {"data": [1, 2], "totalCount": 2}
+
+    async def test_without_limit_sends_none_so_api_default_applies(self, client, mock_api):
+        route = mock_api.get("/n").mock(
+            return_value=httpx.Response(200, json={"data": [], "totalCount": 0})
+        )
+        await client.paginate_offset("/n")
+        assert "limit" not in route.calls.last.request.url.params
+
+    async def test_fetch_all_without_limit_uses_max_limit(self, client, mock_api):
+        route = mock_api.get("/n").mock(
+            side_effect=[
+                httpx.Response(200, json={"data": [1, 2], "totalCount": 3}),
+                httpx.Response(200, json={"data": [3], "totalCount": 3}),
+            ]
+        )
+        result = await client.paginate_offset("/n", fetch_all=True)
+        assert result == {"data": [1, 2, 3], "totalCount": 3}
+        assert [c.request.url.params["offset"] for c in route.calls] == ["0", "2"]
+        assert route.calls[0].request.url.params["limit"] == str(client_mod.NETWORK_MAX_LIMIT)
+
+    async def test_fetch_all_honors_caller_limit(self, client, mock_api):
+        route = mock_api.get("/n").mock(
+            return_value=httpx.Response(200, json={"data": [], "totalCount": 0})
+        )
+        await client.paginate_offset("/n", limit=5, fetch_all=True)
+        assert route.calls.last.request.url.params["limit"] == "5"
+
+    async def test_empty_page_ends_fetch_all_even_if_total_is_higher(self, client, mock_api):
+        route = mock_api.get("/n").mock(
+            return_value=httpx.Response(200, json={"data": [], "totalCount": 9})
+        )
+        result = await client.paginate_offset("/n", fetch_all=True)
+        assert route.call_count == 1
+        assert result == {"data": [], "totalCount": 9}
+
+    async def test_fetch_all_stops_at_max_pages(self, client, mock_api, monkeypatch):
+        monkeypatch.setattr(client_mod, "MAX_PAGES", 2)
+        mock_api.get("/n").mock(
+            return_value=httpx.Response(200, json={"data": [1], "totalCount": 10})
+        )
+        result = await client.paginate_offset("/n", fetch_all=True)
+        assert result["data"] == [1, 1]
+        assert result["next_offset"] == 2
+        assert "Stopped after 2 pages" in result["note"]
+
+    async def test_error_on_later_page_keeps_items_and_offset(self, client, mock_api):
+        mock_api.get("/n").mock(
+            side_effect=[
+                httpx.Response(200, json={"data": [1, 2], "totalCount": 4}),
+                httpx.Response(404, json={"message": "gone"}),
+            ]
+        )
+        result = await client.paginate_offset("/n", fetch_all=True)
+        assert result["status_code"] == 404
+        assert result["data"] == [1, 2]
+        assert result["next_offset"] == 2

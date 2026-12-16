@@ -10,7 +10,7 @@ from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BeforeValidator, Field
 
-from mcp_unifi.client import MAX_PAGE_SIZE, MAX_PAGES
+from mcp_unifi.client import MAX_PAGE_SIZE, MAX_PAGES, NETWORK_MAX_LIMIT
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True)
 
@@ -39,8 +39,42 @@ FetchAll = Annotated[
     bool,
     Field(
         description=(
-            f"Follow next_token automatically, up to {MAX_PAGES} pages. If that cap is "
-            "reached, the result still includes next_token for the remaining pages."
+            f"Keep requesting pages automatically, up to {MAX_PAGES}. If that cap is reached, "
+            "the result still includes next_token / next_offset for the remaining pages."
+        )
+    ),
+]
+
+# Network API (proxied to a console through the Site Manager connector).
+HostId = Annotated[str, Field(description="Console ID (hostId) from get_hosts or get_sites.")]
+NetworkSiteId = Annotated[
+    str,
+    Field(
+        description=(
+            "Network site UUID from network_get_sites. This is not the Site Manager siteId "
+            "that get_sites returns."
+        )
+    ),
+]
+Offset = Annotated[
+    int,
+    Field(ge=0, description="Items to skip; pass next_offset from a previous page to continue."),
+]
+Limit = Annotated[
+    int | None,
+    Field(
+        ge=1,
+        le=NETWORK_MAX_LIMIT,
+        description=f"Items per page, 1-{NETWORK_MAX_LIMIT} (API default 25).",
+    ),
+]
+Filter = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Network API filter expression: <property>.<function>(args), combined with "
+            "and(...), or(...), not(...). Strings are single-quoted; like() uses * and . "
+            "wildcards. Example: and(state.eq('ONLINE'), name.like('USW*'))."
         )
     ),
 ]
@@ -54,3 +88,8 @@ def path_id(value: str) -> str:
     if value.strip() in ("", ".", ".."):
         raise ToolError(f"{value!r} is not a valid ID.")
     return quote(value, safe=":")
+
+
+def network_path(host_id: str, path: str) -> str:
+    """Connector path that proxies `path` to the console's UniFi Network application."""
+    return f"/v1/connector/consoles/{path_id(host_id)}/proxy/network{path}"
